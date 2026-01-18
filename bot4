@@ -1,0 +1,270 @@
+import os
+import time
+import requests
+import json
+import re
+from dotenv import load_dotenv
+from datetime import datetime
+import numpy as np
+
+load_dotenv()
+
+CACHE_FILE = os.path.join("common", "analysis_cache.json")
+PRICE_HISTORY_FILE = os.path.join("common", "price.json")
+
+# --- CONFIG ---
+VENICE_API_KEY = os.getenv("VENICE_API_KEY")
+if not VENICE_API_KEY:
+    raise ValueError("Set VENICE_API_KEY in .env")
+
+VENICE_URL = "https://api.venice.ai/api/v1/chat/completions"
+VENICE_MODEL = "grok-41-fast"
+
+# Ollama local fallback
+OLLAMA_URL = "http://localhost:11434/api/generate"
+OLLAMA_MODEL = "llama3.2:3b"  # ← Fixed: now defined
+
+# All coins
+SYMBOLS = [
+    "BTC", "ETH", "SOL", "LINK", "TAO", "AR", "ZK", "ZEC", "ICP", "VIRTUALS",
+    "DOGE", "ADA", "TRX", "TON", "AVAX", "SUI", "PEPE", "NEAR", "DOT", "LTC",
+    "SHIB", "MATIC", "UNI", "APT", "HBAR", "FIL", "MON", "ARB", "INJ", "RUNE",
+    "AAVE", "ELIZAOS", "ATOM", "ALGO", "VET", "XLM", "MANA", "SAND", "GRT", "AXS",
+    "THETA", "FTM", "FLOW", "XTZ", "KAVA", "ARKM", "IP", "HYPE",
+    "CGPT", "COOKIE", "OCEAN", "GLM", "NMR", "VVV"
+]
+
+last_prediction = {symbol: 0 for symbol in SYMBOLS}  # -1 = SELL, 0 = HOLD, +1 = BUY
+
+# Virtual portfolio
+portfolio = {"USDC": 1000.0}
+positions = {s: 0.0 for s in SYMBOLS}
+
+# --- Load analysis cache ---
+def load_analysis_cache():
+    if not os.path.exists(CACHE_FILE):
+        return {}
+    try:
+        with open(CACHE_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except:
+        return {}
+
+# --- Load price history ---
+def load_price_history():
+    if not os.path.exists(PRICE_HISTORY_FILE):
+        return {}
+    try:
+        with open(PRICE_HISTORY_FILE, 'r', encoding='utf-8') as f:
+            return json.load(f)
+    except:
+        return {}
+
+# --- Get current price and rating from cache ---
+def get_price_and_rating(symbol, cache):
+    data = cache.get(symbol, {})
+    price = data.get("price", 0.0)
+    grade = data.get("grade", "N/A")
+    return price, grade
+
+# --- Get daily history ---
+def get_daily_history(symbol, price_history):
+    return price_history.get(symbol, [])
+
+# --- True SMMA ---
+def smma(prices, period):
+    if len(prices) < period:
+        return [None] * len(prices)
+    smma_val = sum(prices[:period]) / period
+    result = [None] * (period - 1) + [smma_val]
+    for i in range(period, len(prices)):
+        smma_val = (smma_val * (period - 1) + prices[i]) / period
+        result.append(smma_val)
+    return result
+
+# --- Larsson Trend ---
+def get_larsson_trend(prices):
+    if len(prices) < 30:
+        return "NEUTRAL"
+    short_smma = smma(prices, 15)
+    long_smma = smma(prices, 29)
+    
+    short = short_smma[-1]
+    long = long_smma[-1]
+    
+    recent = prices[-14:]
+    volatility = (max(recent) - min(recent)) * 0.3
+    
+    if short > long + volatility:
+        return "UPTREND"
+    elif short < long - volatility:
+        return "DOWNTREND"
+    return "NEUTRAL"
+
+# --- Improved kNN ---
+def knn_predict_improved(symbol, price_history):
+    prices = get_daily_history(symbol, price_history)
+    if len(prices) < 50:
+        return 0, 0.0
+    
+    returns = np.diff(prices[-50:])
+    volatility = np.std(returns)
+    momentum = np.mean(returns[-10:])
+    
+    k = 20
+    recent_pattern = returns[-10:]
+    distances = []
+    for i in range(len(returns) - 20):
+        pattern = returns[i:i+10]
+        dist = np.linalg.norm(pattern - recent_pattern)
+        future_return = returns[i+10]
+        distances.append((dist, np.sign(future_return)))
+    
+    distances.sort()
+    nearest = distances[:k]
+    prediction_sum = sum(d for _, d in nearest)
+    confidence = abs(prediction_sum) / k
+    
+    prediction = 1 if prediction_sum > 0 else -1 if prediction_sum < 0 else 0
+    
+    return prediction, round(confidence, 3)
+
+# --- Venice primary + Ollama fallback confidence ---
+def get_ollama_confidence(symbol, knn_prediction, knn_confidence, larsson_trend):
+    direction = "bullish" if knn_prediction > 0 else "bearish" if knn_prediction < 0 else "neutral"
+    prompt = f"""
+Coin: {symbol}
+kNN signal: {direction} (confidence {knn_confidence:.3f})
+Larsson trend: {larsson_trend}
+
+Rate the strength of this combined signal:
+1. Confidence (High/Medium/Low)
+2. Short reason (max 10 words)
+
+Format:
+Confidence: High/Medium/Low - reason
+"""
+    # Try Venice first
+    if VENICE_API_KEY:
+        headers = {"Authorization": f"Bearer {VENICE_API_KEY}", "Content-Type": "application/json"}
+        payload = {
+            "model": VENICE_MODEL,
+            "messages": [{"role": "user", "content": prompt}],
+            "venice_parameters": {"enable_web_search": "auto"},
+            "temperature": 0.3,
+            "max_tokens": 100
+        }
+        try:
+            r = requests.post(VENICE_URL, json=payload, headers=headers, timeout=120)
+            if r.ok:
+                return r.json()["choices"][0]["message"]["content"].strip()
+            elif r.status_code in [402, 429]:
+                print(f"Venice no credits — using local Ollama")
+        except:
+            print("Venice failed — using local Ollama")
+    
+    # Ollama fallback
+    payload = {
+        "model": OLLAMA_MODEL,
+        "prompt": prompt,
+        "stream": False,
+        "options": {"temperature": 0.3}
+    }
+    try:
+        r = requests.post(OLLAMA_URL, json=payload, timeout=60)
+        if r.ok:
+            return "(Ollama) " + r.json()["response"].strip()
+    except:
+        pass
+    
+    return "Confidence: Low - no AI response"
+
+# --- Print Portfolio ---
+def print_portfolio(cache):
+    total = portfolio["USDC"]
+    active = []
+    for s in SYMBOLS:
+        value = positions[s] * get_price_and_rating(s, cache)[0]
+        if value > 1:
+            active.append(f"{s}: ${value:.2f}")
+        total += value
+    print(f"\nPortfolio: USDC ${portfolio['USDC']:.2f} | Total ~${total:.2f}")
+    if active:
+        print(f"Active: {', '.join(active)}")
+    print("-" * 60)
+
+# --- Virtual Trade ---
+def execute_virtual_trade(symbol, decision, confidence, current_price):
+    percent = 0.02 + (confidence - 0.5) * 0.16  # 2% to 10%
+    amount_usdc = portfolio["USDC"] * percent
+    if amount_usdc < 50:
+        return
+    
+    if decision == "BUY":
+        coins = amount_usdc / current_price
+        portfolio["USDC"] -= amount_usdc
+        positions[symbol] += coins
+        print(f"✅ BUY {coins:.6f} {symbol} @ ${current_price:.2f} (${amount_usdc:.2f} | conf {confidence:.3f})")
+    elif decision == "SELL":
+        if positions[symbol] <= 0:
+            return
+        coins = positions[symbol]
+        usdc = coins * current_price
+        positions[symbol] = 0.0
+        portfolio["USDC"] += usdc
+        print(f"✅ SELL ALL {coins:.6f} {symbol} for ${usdc:.2f} (conf {confidence:.3f})")
+    
+    print_portfolio(cache)
+
+# --- Main Loop ---
+if __name__ == "__main__":
+    print("Bot 4: Fast kNN Trader — Confirmed by Larsson + Venice/Ollama Confidence")
+    print(f"Monitoring {len(SYMBOLS)} coins for Recall competition")
+    
+    while True:
+        cache = load_analysis_cache()
+        price_history = load_price_history()
+        print_portfolio(cache)
+        
+        for symbol in SYMBOLS:
+            current_price, _ = get_price_and_rating(symbol, cache)
+            if current_price == 0:
+                print(f"[{symbol}] No price in cache")
+                continue
+            
+            # kNN prediction
+            prediction, confidence = knn_predict_improved(symbol, price_history)
+            signal = "BUY" if prediction > 0 else "SELL" if prediction < 0 else "HOLD"
+            
+            # Larsson trend confirmation
+            larsson_trend = get_larsson_trend(get_daily_history(symbol, price_history))
+            
+            # Only act if kNN and Larsson agree
+            confirmed = False
+            if prediction > 0 and larsson_trend == "UPTREND":
+                confirmed = True
+                decision = "BUY"
+            elif prediction < 0 and larsson_trend == "DOWNTREND":
+                confirmed = True
+                decision = "SELL"
+            
+            grade = cache.get(symbol, {}).get("grade", "N/A")
+            grade_str = f"{grade}/10" if grade != "N/A" else "N/A"
+            
+            print(f"{symbol:6} | ${current_price:8.2f} | {grade_str:<6} | kNN: {signal:8} (conf {confidence:.3f}) | Larsson: {larsson_trend}", end="")
+            
+            if prediction != last_prediction[symbol] and prediction != 0:
+                print(f"  ← kNN FLIP!")
+                if confirmed and confidence >= 0.5:
+                    ollama_conf = get_ollama_confidence(symbol, prediction, confidence, larsson_trend)
+                    print(f"         CONFIRMED BY LARSSON | {ollama_conf}")
+                    execute_virtual_trade(symbol, decision, confidence, current_price)
+                else:
+                    print("         Not confirmed by Larsson — skipped")
+            else:
+                print()
+            
+            last_prediction[symbol] = prediction
+        
+        print("Sleeping 30 minutes...\n")
+        time.sleep(1800)
